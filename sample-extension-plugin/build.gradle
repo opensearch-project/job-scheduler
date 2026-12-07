@@ -52,7 +52,7 @@ configurations {
 
 dependencies {
     compileOnly project(path: ":${rootProject.name}-spi", configuration: 'shadow')
-    testImplementation('org.awaitility:awaitility:4.3.0') {
+    testImplementation('org.awaitility:awaitility:4.4.0') {
         exclude(group: 'org.hamcrest', module: 'hamcrest')
     }
 }
