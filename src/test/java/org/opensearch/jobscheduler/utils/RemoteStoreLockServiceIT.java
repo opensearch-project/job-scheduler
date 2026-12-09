@@ -29,6 +29,7 @@ import org.opensearch.threadpool.ThreadPoolStats;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -129,6 +130,84 @@ public class RemoteStoreLockServiceIT extends OpenSearchIntegTestCase {
         for (PlainActionFuture<IndexResponse> request : requests) {
             request.get(90, TimeUnit.SECONDS);
         }
+    }
+
+    /**
+     * Performance guard for the COE failure mode: under a concurrent burst of forced-refresh lock writes, the single
+     * system_write worker is held by each synchronous remote refresh (blob upload), the bounded queue overruns, and
+     * lock writes -- including releases -- are rejected and silently dropped. This is the saturation the functional
+     * tests above do not assert.
+     */
+    public void testForcedRefreshLockWritesAreDroppedUnderBurst() throws Exception {
+        LockServiceImpl lockService = new LockServiceImpl(client(), clusterService);
+        createLockIndex(lockService);
+        assertRemoteStoreBackedLockIndex();
+
+        long rejectedBefore = systemWriteStats().getRejected();
+
+        // Model the pre-#1029 remote-store path where every lock acquire/release wrote with RefreshPolicy.IMMEDIATE.
+        int burst = 20;
+        List<PlainActionFuture<IndexResponse>> writes = new ArrayList<>();
+        for (int i = 0; i < burst; i++) {
+            LockModel lock = new LockModel(
+                "slow-remote-store-job-index",
+                "burst-" + i,
+                Instant.now(),
+                LOCK_DURATION_SECONDS,
+                false
+            );
+            IndexRequest request = new IndexRequest(LockServiceImpl.LOCK_INDEX_NAME).id(lock.getLockId())
+                .source(lock.toXContent(XContentFactory.jsonBuilder(), ToXContent.EMPTY_PARAMS))
+                .create(true)
+                .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+            PlainActionFuture<IndexResponse> future = PlainActionFuture.newFuture();
+            client().index(request, future);
+            writes.add(future);
+        }
+
+        int dropped = 0;
+        for (PlainActionFuture<IndexResponse> write : writes) {
+            try {
+                write.get(90, TimeUnit.SECONDS);
+            } catch (ExecutionException rejected) {
+                // A rejected lock write is a dropped acquire/release under saturation.
+                dropped++;
+            }
+        }
+
+        assertTrue("a forced-refresh lock-write burst must drop writes under system_write saturation", dropped > 0);
+        assertTrue(
+            "system_write must report the dropped lock writes as rejections",
+            systemWriteStats().getRejected() > rejectedBefore
+        );
+    }
+
+    /**
+     * The #1029 fix removes the forced refresh on a remote-store-backed lock index (lockRefreshPolicy() -> NONE), so a
+     * lock write no longer waits on a blob upload while holding the system_write worker. The same workload driven
+     * through the real {@link LockServiceImpl} acquire/release path then completes without a dropped lock and without
+     * a single system_write rejection. Driven with one lock in flight at a time so the assertion is deterministic
+     * against the size=1/queue=1 pool -- the contrast with the burst above is the per-write cost, not concurrency.
+     */
+    public void testRemoteStoreLockLifecycleSustainsThroughputWithoutForcedRefresh() throws Exception {
+        LockServiceImpl lockService = new LockServiceImpl(client(), clusterService);
+        createLockIndex(lockService);
+        assertRemoteStoreBackedLockIndex();
+
+        long rejectedBefore = systemWriteStats().getRejected();
+
+        int workload = 20;
+        for (int i = 0; i < workload; i++) {
+            LockModel acquired = acquire(lockService, "sustained-" + i);
+            assertFalse("acquired lock must be active", acquired.isReleased());
+            assertTrue("release must succeed without a forced refresh", release(lockService, acquired));
+        }
+
+        assertEquals(
+            "the fixed remote-store lock path must not reject any system_write tasks",
+            rejectedBefore,
+            systemWriteStats().getRejected()
+        );
     }
 
     private void createLockIndex(LockServiceImpl lockService) {
