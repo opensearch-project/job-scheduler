@@ -26,10 +26,10 @@ buildscript {
 
     repositories {
         mavenLocal()
-        maven { url "https://ci.opensearch.org/maven2/" }
-        maven { url "https://ci.opensearch.org/m2/" }
+        maven { url = "https://ci.opensearch.org/maven2/" }
+        maven { url = "https://ci.opensearch.org/m2/" }
         mavenCentral()
-        maven { url "https://ci.opensearch.org/ci/dbc/snapshots/maven/" }
+        maven { url = "https://ci.opensearch.org/ci/dbc/snapshots/maven/" }
     }
 
     dependencies {
@@ -70,30 +70,27 @@ forbiddenApisTest.ignoreFailures = true
 validateNebulaPom.enabled = false
 
 opensearchplugin {
-    name 'opensearch-job-scheduler'
-    description 'OpenSearch Job Scheduler plugin'
-    classname 'org.opensearch.jobscheduler.JobSchedulerPlugin'
+    name = 'opensearch-job-scheduler'
+    description = 'OpenSearch Job Scheduler plugin'
+    classname = 'org.opensearch.jobscheduler.JobSchedulerPlugin'
 }
 
 configurations {
     opensearchPlugin
 }
 
-allprojects {
+allprojects { currentProject ->
     group = 'org.opensearch'
-    version = opensearch_version.tokenize('-')[0] + '.0'
-    if (buildVersionQualifier) {
-        version += "-${buildVersionQualifier}"
-    }
-    if (isSnapshot) {
-        version += "-SNAPSHOT"
-    }
+    version = rootProject.ext.opensearch_build
+    // Core's build plugins read this property from the project they configure.
+    ext.opensearch_version = rootProject.ext.opensearch_version
 
     apply from: "$rootDir/build-tools/repositories.gradle"
 
-    java {
-        targetCompatibility = JavaVersion.VERSION_21
-        sourceCompatibility = JavaVersion.VERSION_21
+    currentProject.pluginManager.withPlugin('java') {
+        def javaExtension = currentProject.extensions.getByType(JavaPluginExtension)
+        javaExtension.targetCompatibility = JavaVersion.VERSION_21
+        javaExtension.sourceCompatibility = JavaVersion.VERSION_21
     }
 
     // Make security settings available to all subprojects
@@ -104,7 +101,7 @@ allprojects {
         afterEvaluate {
             ['esnode.pem', 'esnode-key.pem', 'kirk.pem', 'kirk-key.pem', 'root-ca.pem', 'sample.pem', 'test-kirk.jks'].forEach { file ->
                 File local = project.layout.buildDirectory.file(file).get().asFile
-                download.run {
+                rootProject.download.run {
                     src "https://raw.githubusercontent.com/opensearch-project/security/refs/heads/main/bwc-test/src/test/resources/security/" + file
                     dest local
                     overwrite false
@@ -178,7 +175,7 @@ allprojects {
     project.ext.licenseName = 'The Apache Software License, Version 2.0'
     project.ext.licenseUrl = 'http://www.apache.org/licenses/LICENSE-2.0.txt'
     plugins.withType(ShadowPlugin).whenPluginAdded {
-        publishing {
+        rootProject.publishing {
             repositories {
                 maven {
                     name = 'staging'
@@ -235,9 +232,9 @@ publishing {
 
 repositories {
     mavenLocal()
-    maven { url "https://ci.opensearch.org/maven2/" }
+    maven { url = "https://ci.opensearch.org/maven2/" }
     mavenCentral()
-    maven { url "https://ci.opensearch.org/ci/dbc/snapshots/maven/" }
+    maven { url = "https://ci.opensearch.org/ci/dbc/snapshots/maven/" }
 }
 
 dependencies {
@@ -262,10 +259,8 @@ tasks.generatePomFileForPluginZipPublication.dependsOn publishNebulaPublicationT
 
 integTest {
     exclude 'org/opensearch/jobscheduler/utils/RemoteStoreLockServiceIT.class'
-    if (project.hasProperty('excludeTests')) {
-        project.properties['excludeTests']?.replaceAll('\\s', '')?.split('[,;]')?.each {
-            exclude "${it}"
-        }
+    providers.gradleProperty('excludeTests').orNull?.replaceAll('\\s', '')?.split('[,;]')?.each {
+        exclude it
     }
     systemProperty 'tests.security.manager', 'true'
     systemProperty 'java.io.tmpdir', es_tmp_dir.absolutePath
@@ -413,10 +408,10 @@ afterEvaluate {
             into opensearchplugin.name
         }
 
-        user 'root'
-        permissionGroup 'root'
-        fileMode 0644
-        dirMode 0755
+        user = 'root'
+        permissionGroup = 'root'
+        fileMode = 0644
+        dirMode = 0755
 
         requires('opensearch', versions.opensearch, EQUAL)
         packager = 'Amazon'
@@ -424,10 +419,10 @@ afterEvaluate {
         os = 'LINUX'
         prefix '/usr'
 
-        license 'ASL-2.0'
-        maintainer 'OpenSearch Team <opensearch@amazon.com>'
-        url 'https://opensearch.org/downloads.html'
-        summary '''
+        license = 'ASL-2.0'
+        maintainer = 'OpenSearch Team <opensearch@amazon.com>'
+        url = 'https://opensearch.org/downloads.html'
+        summary = '''
          JobScheduler plugin for OpenSearch.
          Reference documentation can be found at https://docs-beta.opensearch.org/.
     '''.stripIndent().replace('\n', ' ').trim()
