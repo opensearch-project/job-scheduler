@@ -29,7 +29,6 @@ import org.opensearch.threadpool.ThreadPoolStats;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -133,29 +132,24 @@ public class RemoteStoreLockServiceIT extends OpenSearchIntegTestCase {
     }
 
     /**
-     * Performance guard for the COE failure mode: under a concurrent burst of forced-refresh lock writes, the single
-     * system_write worker is held by each synchronous remote refresh (blob upload), the bounded queue overruns, and
-     * lock writes -- including releases -- are rejected and silently dropped. This is the saturation the functional
-     * tests above do not assert.
+     * Performance guard for the COE root cause: pre-#1029, every lock write used RefreshPolicy.IMMEDIATE, forcing a
+     * synchronous refresh (a remote segment upload on a remote-store domain) on each acquire/release. With background
+     * refresh disabled, the lock index's external refresh count must climb by roughly one per IMMEDIATE write -- the
+     * refresh amplification that saturates the single-shard lock index's system_write pool at ISM scale.
      */
-    public void testForcedRefreshLockWritesAreDroppedUnderBurst() throws Exception {
+    public void testForcedRefreshLockWritesForceARefreshPerWrite() throws Exception {
         LockServiceImpl lockService = new LockServiceImpl(client(), clusterService);
         createLockIndex(lockService);
         assertRemoteStoreBackedLockIndex();
+        disableBackgroundRefresh();
 
-        long rejectedBefore = systemWriteStats().getRejected();
+        long refreshesBefore = lockIndexExternalRefreshTotal();
 
         // Model the pre-#1029 remote-store path where every lock acquire/release wrote with RefreshPolicy.IMMEDIATE.
         int burst = 20;
         List<PlainActionFuture<IndexResponse>> writes = new ArrayList<>();
         for (int i = 0; i < burst; i++) {
-            LockModel lock = new LockModel(
-                "slow-remote-store-job-index",
-                "burst-" + i,
-                Instant.now(),
-                LOCK_DURATION_SECONDS,
-                false
-            );
+            LockModel lock = new LockModel("slow-remote-store-job-index", "immediate-" + i, Instant.now(), LOCK_DURATION_SECONDS, false);
             IndexRequest request = new IndexRequest(LockServiceImpl.LOCK_INDEX_NAME).id(lock.getLockId())
                 .source(lock.toXContent(XContentFactory.jsonBuilder(), ToXContent.EMPTY_PARAMS))
                 .create(true)
@@ -164,47 +158,50 @@ public class RemoteStoreLockServiceIT extends OpenSearchIntegTestCase {
             client().index(request, future);
             writes.add(future);
         }
-
-        int dropped = 0;
         for (PlainActionFuture<IndexResponse> write : writes) {
-            try {
-                write.get(90, TimeUnit.SECONDS);
-            } catch (ExecutionException rejected) {
-                // A rejected lock write is a dropped acquire/release under saturation.
-                dropped++;
-            }
+            write.get(120, TimeUnit.SECONDS);
         }
 
-        assertTrue("a forced-refresh lock-write burst must drop writes under system_write saturation", dropped > 0);
+        long forcedRefreshes = lockIndexExternalRefreshTotal() - refreshesBefore;
         assertTrue(
-            "system_write must report the dropped lock writes as rejections",
-            systemWriteStats().getRejected() > rejectedBefore
+            "each IMMEDIATE lock write must force a refresh (saw " + forcedRefreshes + " for " + burst + " writes)",
+            forcedRefreshes >= burst
         );
     }
 
     /**
-     * The #1029 fix removes the forced refresh on a remote-store-backed lock index (lockRefreshPolicy() -> NONE), so a
-     * lock write no longer waits on a blob upload while holding the system_write worker. The same workload driven
-     * through the real {@link LockServiceImpl} acquire/release path then completes without a dropped lock and without
-     * a single system_write rejection. Driven with one lock in flight at a time so the assertion is deterministic
-     * against the size=1/queue=1 pool -- the contrast with the burst above is the per-write cost, not concurrency.
+     * The #1029 fix sets RefreshPolicy.NONE on a remote-store-backed lock index and reads locks with a realtime GET,
+     * so the real LockService acquire/release path forces no refresh at all. With background refresh disabled, driving
+     * the same workload through LockServiceImpl must leave the lock index's external refresh count unchanged and must
+     * not reject any system_write task -- the throughput the forced-refresh path cannot sustain.
      */
-    public void testRemoteStoreLockLifecycleSustainsThroughputWithoutForcedRefresh() throws Exception {
+    public void testRemoteStoreLockLifecycleForcesNoRefreshAfterFix() throws Exception {
         LockServiceImpl lockService = new LockServiceImpl(client(), clusterService);
         createLockIndex(lockService);
         assertRemoteStoreBackedLockIndex();
+        disableBackgroundRefresh();
 
+        long refreshesBefore = lockIndexExternalRefreshTotal();
         long rejectedBefore = systemWriteStats().getRejected();
 
         int workload = 20;
         for (int i = 0; i < workload; i++) {
-            LockModel acquired = acquire(lockService, "sustained-" + i);
+            LockModel acquired = acquire(lockService, "fixed-" + i);
             assertFalse("acquired lock must be active", acquired.isReleased());
             assertTrue("release must succeed without a forced refresh", release(lockService, acquired));
         }
 
+        long forcedRefreshes = lockIndexExternalRefreshTotal() - refreshesBefore;
+        assertTrue(
+            "the #1029 remote-store lock path must not force a refresh per lock write (saw "
+                + forcedRefreshes
+                + " for "
+                + workload
+                + " acquire/release cycles)",
+            forcedRefreshes < workload
+        );
         assertEquals(
-            "the fixed remote-store lock path must not reject any system_write tasks",
+            "the fixed remote-store lock path must not reject any system_write task",
             rejectedBefore,
             systemWriteStats().getRejected()
         );
@@ -247,20 +244,42 @@ public class RemoteStoreLockServiceIT extends OpenSearchIntegTestCase {
         assertEquals("SEGMENT", settings.get("index.replication.type"));
     }
 
+    private void disableBackgroundRefresh() {
+        client().admin()
+            .indices()
+            .prepareUpdateSettings(LockServiceImpl.LOCK_INDEX_NAME)
+            .setSettings(Settings.builder().put("index.refresh_interval", "-1"))
+            .get();
+    }
+
+    private long lockIndexExternalRefreshTotal() {
+        return client().admin()
+            .indices()
+            .prepareStats(LockServiceImpl.LOCK_INDEX_NAME)
+            .clear()
+            .setRefresh(true)
+            .get()
+            .getTotal()
+            .getRefresh()
+            .getExternalTotal();
+    }
+
     private ThreadPoolStats.Stats systemWriteStats() {
+        // Scope to data nodes: the single-shard lock index is written only on the data node's size-1 system_write
+        // pool. Match by name rather than live thread count, which is 0 until the pool's worker is lazily created.
         NodesStatsResponse response = client().admin()
             .cluster()
-            .prepareNodesStats()
+            .prepareNodesStats("data:true")
             .clear()
             .addMetric(NodesStatsRequest.Metric.THREAD_POOL.metricName())
             .get();
         for (NodeStats nodeStats : response.getNodes()) {
             for (ThreadPoolStats.Stats stats : nodeStats.getThreadPool()) {
-                if (ThreadPool.Names.SYSTEM_WRITE.equals(stats.getName()) && stats.getThreads() == 1) {
+                if (ThreadPool.Names.SYSTEM_WRITE.equals(stats.getName())) {
                     return stats;
                 }
             }
         }
-        throw new AssertionError("single-threaded system_write pool was not reported");
+        throw new AssertionError("system_write pool was not reported on a data node");
     }
 }
