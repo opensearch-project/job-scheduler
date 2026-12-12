@@ -26,8 +26,6 @@ import java.util.concurrent.TimeUnit;
 import static org.awaitility.Awaitility.await;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.apache.hc.core5.http.io.entity.EntityUtils;
 
@@ -41,7 +39,7 @@ public class SampleJobRunnerRestIT extends SampleExtensionIntegTestCase {
         SampleJobParameter jobParameter = new SampleJobParameter();
         jobParameter.setJobName("sample-job-it");
         jobParameter.setIndexToWatch("http-logs");
-        jobParameter.setSchedule(new IntervalSchedule(Instant.now(), 5, ChronoUnit.SECONDS));
+        jobParameter.setSchedule(new IntervalSchedule(Instant.now(), 1, ChronoUnit.MINUTES));
         jobParameter.setLockDurationSeconds(5L);
 
         // Creates a new watcher job.
@@ -49,6 +47,7 @@ public class SampleJobRunnerRestIT extends SampleExtensionIntegTestCase {
         SampleJobParameter schedJobParameter = createWatcherJob(jobId, jobParameter);
 
         // Asserts that job is created with correct parameters.
+        Assert.assertEquals(60, ((IntervalSchedule) schedJobParameter.getSchedule()).getInterval());
         Assert.assertEquals(jobParameter.getName(), schedJobParameter.getName());
         Assert.assertEquals(jobParameter.getIndexToWatch(), schedJobParameter.getIndexToWatch());
         Assert.assertEquals(jobParameter.getLockDurationSeconds(), schedJobParameter.getLockDurationSeconds());
@@ -325,20 +324,8 @@ public class SampleJobRunnerRestIT extends SampleExtensionIntegTestCase {
         String LOCK_INFO_URI,
         Function<Map<String, Object>, Boolean> navigationFunction
     ) throws IOException, InterruptedException {
-        AtomicLong prevLockAcquiredTime = new AtomicLong(0L);
-        AtomicReference<LockModel> lock = new AtomicReference<>();
-
-        try {
-            lock.set(getLockByJobId(jobId));
-            if (lock.get() != null && prevLockAcquiredTime.get() == 0L && lock.get().isReleased()) {
-                prevLockAcquiredTime.set(lock.get().getLockTime().toEpochMilli());
-            }
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        }
-
-        // Wait until lock is acquired (released=false)
-        await().atMost(15, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).ignoreExceptions().until(() -> {
+        LockModel previous = getLockByJobId(jobId);
+        await().atMost(15, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until(() -> {
             LockModel currentLock = getLockByJobId(jobId);
             return currentLock != null && !currentLock.isReleased();
         });
@@ -348,10 +335,7 @@ public class SampleJobRunnerRestIT extends SampleExtensionIntegTestCase {
             .ignoreExceptions()
             .until(() -> !navigationFunction.apply(parseResponse(makeRequest(client(), "GET", LOCK_INFO_URI, Map.of(), null))));
 
-        await().atMost(maxTimeInSec, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).ignoreExceptions().until(() -> {
-            lock.set(getLockByJobId(jobId));
-            return lock.get() != null && lock.get().getLockTime().toEpochMilli() != prevLockAcquiredTime.get() && lock.get().isReleased();
-        });
+        waitForReleasedLock(jobId, maxTimeInSec, previous);
     }
 
     // Checks if lock is released, returns true if no locks exist (no active lock)
