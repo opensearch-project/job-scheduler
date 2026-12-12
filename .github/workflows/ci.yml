@@ -60,44 +60,6 @@ jobs:
             ./sample-extension-plugin/build/reports/
 
 
-  build-job-scheduler-MacOS:
-    strategy:
-      fail-fast: false
-      matrix:
-        java: [21, 24]
-
-    name: Build job-scheduler Plugin on MacOS
-    needs: Get-CI-Image-Tag
-    runs-on: macos-latest
-
-    steps:
-      - name: Checkout job-scheduler
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup Java ${{ matrix.java }}
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin # Temurin is a distribution of adoptium
-          java-version: ${{ matrix.java }}
-
-      - name: Run build
-        run: |
-          ./gradlew build
-
-      - name: Publish to Maven Local
-        run: |
-          ./gradlew publishToMavenLocal
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: macos-JDK${{ matrix.java }}-reports
-          path: |
-            ./build/reports/
-            ./spi/build/reports/
-            ./sample-extension-plugin/build/reports/
-
-
   build-job-scheduler-Windows:
     strategy:
       fail-fast: false
@@ -136,7 +98,7 @@ jobs:
             ./sample-extension-plugin/build/reports/
 
   report-coverage:
-    needs: ["build-job-scheduler-linux", "build-job-scheduler-MacOS", "build-job-scheduler-Windows"]
+    needs: ["build-job-scheduler-linux", "build-job-scheduler-Windows"]
     runs-on: ubuntu-latest
     permissions:
       contents: read

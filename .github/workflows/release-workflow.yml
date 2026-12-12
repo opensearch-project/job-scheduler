@@ -13,7 +13,7 @@ jobs:
     # Job name
     name: Build Job-scheduler with JDK ${{ matrix.java }}
     # This job runs on Linux
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       # This step uses the checkout Github action: https://github.com/actions/checkout
       - name: Checkout Branch
