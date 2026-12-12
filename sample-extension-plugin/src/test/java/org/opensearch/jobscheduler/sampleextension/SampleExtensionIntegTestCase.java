@@ -62,6 +62,7 @@ import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
@@ -76,8 +77,6 @@ import java.util.Optional;
 import static org.awaitility.Awaitility.await;
 
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 
 public class SampleExtensionIntegTestCase extends OpenSearchRestTestCase {
 
@@ -371,8 +370,9 @@ public class SampleExtensionIntegTestCase extends OpenSearchRestTestCase {
         params.put("job_name", jobParameter.getName());
         params.put("index", jobParameter.getIndexToWatch());
         params.put("enabled", String.valueOf(jobParameter.isEnabled()));
-        if (jobParameter.getSchedule() instanceof IntervalSchedule) {
-            params.put("interval", String.valueOf(((IntervalSchedule) jobParameter.getSchedule()).getInterval()));
+        if (jobParameter.getSchedule() instanceof IntervalSchedule schedule) {
+            // The sample REST endpoint accepts intervals in seconds.
+            params.put("interval", String.valueOf(Duration.of(schedule.getInterval(), schedule.getUnit()).toSeconds()));
         } else if (jobParameter.getSchedule() instanceof CronSchedule) {
             params.put("cron", ((CronSchedule) jobParameter.getSchedule()).getCronExpression());
         }
@@ -471,24 +471,19 @@ public class SampleExtensionIntegTestCase extends OpenSearchRestTestCase {
         return Integer.parseInt(responseJson.get("count").toString());
     }
 
-    protected void waitUntilLockIsAcquiredAndReleased(String jobId) {
+    protected void waitUntilLockIsAcquiredAndReleased(String jobId) throws IOException {
         waitUntilLockIsAcquiredAndReleased(jobId, 20);
     }
 
-    protected void waitUntilLockIsAcquiredAndReleased(String jobId, int maxTimeInSec) {
-        AtomicLong prevLockAcquiredTime = new AtomicLong(0L);
-        AtomicReference<LockModel> lock = new AtomicReference<>();
-        try {
-            lock.set(getLockByJobId(jobId));
-            if (lock.get() != null && prevLockAcquiredTime.get() == 0L && lock.get().isReleased()) {
-                prevLockAcquiredTime.set(lock.get().getLockTime().toEpochMilli());
-            }
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        }
-        await().atMost(maxTimeInSec, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).ignoreExceptions().until(() -> {
-            lock.set(getLockByJobId(jobId));
-            return lock.get() != null && lock.get().getLockTime().toEpochMilli() != prevLockAcquiredTime.get() && lock.get().isReleased();
+    protected void waitUntilLockIsAcquiredAndReleased(String jobId, int maxTimeInSec) throws IOException {
+        waitForReleasedLock(jobId, maxTimeInSec, getLockByJobId(jobId));
+    }
+
+    protected void waitForReleasedLock(String jobId, int maxTimeInSec, LockModel previous) {
+        Instant previousLockTime = previous != null && previous.isReleased() ? previous.getLockTime() : null;
+        await().atMost(maxTimeInSec, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until(() -> {
+            LockModel lock = getLockByJobId(jobId);
+            return lock != null && lock.isReleased() && !lock.getLockTime().equals(previousLockTime);
         });
     }
 
@@ -509,10 +504,12 @@ public class SampleExtensionIntegTestCase extends OpenSearchRestTestCase {
             adminClient(),
             "POST",
             "/.opendistro-job-scheduler-lock/_search",
-            Map.of("ignore", "404"),
+            Map.of("ignore", "404,503"),
             new StringEntity(entity, ContentType.APPLICATION_JSON)
         );
-        if (response.getStatusLine().getStatusCode() == 404) {
+        // The first job creates the lock index. Its primary shard may still be starting when polling begins.
+        int status = response.getStatusLine().getStatusCode();
+        if (status == 404 || status == 503) {
             return null;
         }
         Map<String, Object> responseJson = JsonXContent.jsonXContent.createParser(
