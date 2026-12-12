@@ -84,6 +84,51 @@ public class JobSchedulerTests extends OpenSearchTestCase {
         Mockito.verify(this.threadPool, Mockito.times(1)).schedule(Mockito.any(), Mockito.any(), Mockito.anyString());
     }
 
+    public void testPauseDoesNotInterruptRunningJobOrAllowQueuedRunAfterResume() throws Exception {
+        Schedule schedule = Mockito.mock(Schedule.class);
+        Mockito.when(schedule.getNextExecutionTime(Mockito.any())).thenReturn(Instant.now().plusSeconds(60));
+        ScheduledJobParameter job = buildScheduledJobParameter("id", "job", Instant.now(), Instant.now(), schedule, true);
+        List<Runnable> pending = new CopyOnWriteArrayList<>();
+        Mockito.when(threadPool.schedule(Mockito.any(), Mockito.any(), Mockito.anyString())).thenAnswer(invocation -> {
+            pending.add(invocation.getArgument(0));
+            return Mockito.mock(Scheduler.ScheduledCancellable.class);
+        });
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        List<String> completed = new CopyOnWriteArrayList<>();
+        ScheduledJobRunner runner = (parameter, context) -> {
+            started.countDown();
+            try {
+                release.await();
+                completed.add(parameter.getName());
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+        };
+        assertTrue(scheduler.schedule("index", "id", job, runner, dummyVersion, jitterLimit));
+        Thread running = new Thread(pending.get(0));
+        running.start();
+        try {
+            assertTrue(started.await(10, TimeUnit.SECONDS));
+            scheduler.setPaused(true);
+            scheduler.cancelPendingJobs();
+            assertFalse(scheduler.schedule("index", "id", job, runner, dummyVersion, jitterLimit));
+            assertTrue(scheduler.getScheduledJobIds("index").isEmpty());
+        } finally {
+            release.countDown();
+            running.join();
+        }
+        assertEquals(List.of("job"), completed);
+        scheduler.setPaused(false);
+        // Simulate a timer that was already handed to the executor when cancellation ran.
+        pending.get(1).run();
+        assertEquals(2, pending.size());
+        assertEquals(List.of("job"), completed);
+        assertTrue(scheduler.schedule("index", "id", job, runner, dummyVersion, jitterLimit));
+        pending.get(2).run();
+        assertEquals(List.of("job", "job"), completed);
+    }
+
     public void testSchedule_disabledJob() {
         ScheduledJobParameter jobParameter = buildScheduledJobParameter(
             "job-id",

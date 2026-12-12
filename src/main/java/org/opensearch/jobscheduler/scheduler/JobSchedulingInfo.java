@@ -18,7 +18,7 @@ public class JobSchedulingInfo {
     private String indexName;
     private String jobId;
     private ScheduledJobParameter jobParameter;
-    private boolean descheduled = false;
+    private volatile boolean descheduled = false;
     private Instant actualPreviousExecutionTime;
     private Instant expectedPreviousExecutionTime;
     private Instant expectedExecutionTime;

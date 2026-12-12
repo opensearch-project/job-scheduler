@@ -8,6 +8,7 @@
  */
 package org.opensearch.jobscheduler.sampleextension;
 
+import org.opensearch.client.Request;
 import org.opensearch.client.Response;
 import org.opensearch.common.xcontent.LoggingDeprecationHandler;
 import org.opensearch.common.xcontent.json.JsonXContent;
@@ -81,6 +82,33 @@ public class GetScheduledJobInfoIT extends SampleExtensionIntegTestCase {
         // Refresh indices to ensure all jobs are available
         makeRequest(client(), "POST", "/_refresh", Collections.emptyMap(), null);
 
+    }
+
+    public void testPauseAndResumeScheduling() throws Exception {
+        assertBusy(() -> assertEquals(4, scheduledJobCount()));
+        try {
+            setSchedulerEnabled(false);
+            assertBusy(() -> assertEquals(0, scheduledJobCount()));
+            deleteWatcherJob("test-job-1");
+            createWatcherJob("test-job-1", jobParam1);
+            deleteWatcherJob("test-job-3");
+            makeRequest(client(), "POST", "/_refresh", Collections.emptyMap(), null);
+            assertEquals(0, scheduledJobCount());
+        } finally {
+            setSchedulerEnabled(null);
+        }
+        assertBusy(() -> assertEquals(3, scheduledJobCount()));
+    }
+
+    private void setSchedulerEnabled(Boolean enabled) throws IOException {
+        Request request = new Request("PUT", "/_cluster/settings");
+        request.setJsonEntity("{\"persistent\":{\"plugins.jobscheduler.enabled\":" + enabled + "}}");
+        client().performRequest(request);
+    }
+
+    private int scheduledJobCount() throws IOException {
+        Response response = makeRequest(client(), "GET", "/_plugins/_job_scheduler/api/jobs", Collections.emptyMap(), null);
+        return (int) parseResponse(response).get("total_jobs");
     }
 
     public void testGetScheduledJobInfoEntireCluster() throws IOException {

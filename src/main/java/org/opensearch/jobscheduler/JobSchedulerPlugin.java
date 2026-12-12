@@ -161,6 +161,7 @@ public class JobSchedulerPlugin extends Plugin implements ActionPlugin, Extensib
         settingList.add(LegacyOpenDistroJobSchedulerSettings.SWEEP_BACKOFF_RETRY_COUNT);
         settingList.add(LegacyOpenDistroJobSchedulerSettings.SWEEP_PERIOD);
         settingList.add(LegacyOpenDistroJobSchedulerSettings.JITTER_LIMIT);
+        settingList.add(JobSchedulerSettings.ENABLED);
         settingList.add(JobSchedulerSettings.SWEEP_PAGE_SIZE);
         settingList.add(JobSchedulerSettings.REQUEST_TIMEOUT);
         settingList.add(JobSchedulerSettings.SWEEP_BACKOFF_MILLIS);
