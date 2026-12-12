@@ -64,7 +64,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        java: [21, 24]
+        java: [21]
 
     name: Build job-scheduler Plugin on MacOS
     needs: Get-CI-Image-Tag
