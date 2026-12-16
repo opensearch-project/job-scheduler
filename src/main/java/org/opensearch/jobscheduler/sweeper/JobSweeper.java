@@ -94,6 +94,8 @@ public class JobSweeper extends LifecycleListener implements IndexingOperationLi
 
     private volatile long lastFullSweepTimeNano;
 
+    private volatile boolean enabled;
+    private long settingsGeneration;
     private volatile TimeValue sweepPeriod;
     private volatile Integer sweepPageMaxSize;
     private volatile TimeValue sweepSearchTimeout;
@@ -132,6 +134,8 @@ public class JobSweeper extends LifecycleListener implements IndexingOperationLi
     }
 
     private void loadSettings(Settings settings) {
+        this.enabled = JobSchedulerSettings.ENABLED.get(settings);
+        this.scheduler.setPaused(!enabled);
         this.sweepPeriod = JobSchedulerSettings.SWEEP_PERIOD.get(settings);
         this.sweepPageMaxSize = JobSchedulerSettings.SWEEP_PAGE_SIZE.get(settings);
         this.sweepSearchTimeout = JobSchedulerSettings.REQUEST_TIMEOUT.get(settings);
@@ -149,7 +153,41 @@ public class JobSweeper extends LifecycleListener implements IndexingOperationLi
         this.sweepSearchBackoff = this.updateRetryPolicy();
     }
 
+    private synchronized void setEnabled(boolean enabled) {
+        long generation = ++settingsGeneration;
+        if (!enabled) {
+            this.enabled = false;
+            // Stop dispatch immediately. Do the per-job work off the cluster applier thread.
+            scheduler.setPaused(true);
+            cancelBackgroundSweep();
+            fullSweepExecutor.execute(() -> {
+                scheduler.cancelPendingJobs();
+                // Unchanged documents must be scheduled again on resume.
+                sweptJobs.clear();
+            });
+        } else {
+            // The single sweep executor finishes any previous sweep and cancellation first.
+            fullSweepExecutor.execute(() -> {
+                if (resumeScheduler(generation)) {
+                    sweepAllJobIndices();
+                }
+            });
+        }
+    }
+
+    private synchronized boolean resumeScheduler(long generation) {
+        // A more recent maintenance window may have started while this task was queued.
+        if (generation != settingsGeneration) {
+            return false;
+        }
+        scheduler.setPaused(false);
+        enabled = true;
+        initBackgroundSweep();
+        return true;
+    }
+
     private void addConfigListeners() {
+        clusterService.getClusterSettings().addSettingsUpdateConsumer(JobSchedulerSettings.ENABLED, this::setEnabled);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(JobSchedulerSettings.SWEEP_PERIOD, timeValue -> {
             sweepPeriod = timeValue;
             log.debug("Reinitializing background full sweep with period: {}", this.sweepPeriod.getMinutes());
@@ -194,9 +232,15 @@ public class JobSweeper extends LifecycleListener implements IndexingOperationLi
     }
 
     @Override
-    public void beforeStop() {
-        if (this.scheduledFullSweep != null) {
-            this.scheduledFullSweep.cancel();
+    public synchronized void beforeStop() {
+        settingsGeneration++;
+        cancelBackgroundSweep();
+    }
+
+    private void cancelBackgroundSweep() {
+        if (scheduledFullSweep != null) {
+            scheduledFullSweep.cancel();
+            scheduledFullSweep = null;
         }
     }
 
@@ -207,6 +251,9 @@ public class JobSweeper extends LifecycleListener implements IndexingOperationLi
 
     @Override
     public void postIndex(ShardId shardId, Engine.Index index, Engine.IndexResult result) {
+        if (!enabled) {
+            return;
+        }
         if (result.getResultType().equals(Engine.Result.Type.FAILURE)) {
             log.info("Indexing failed for job {} on index {}", index.id(), shardId.getIndexName());
             return;
@@ -230,10 +277,8 @@ public class JobSweeper extends LifecycleListener implements IndexingOperationLi
     @Override
     public void postDelete(ShardId shardId, Engine.Delete delete, Engine.DeleteResult result) {
         if (result.getResultType() == Engine.Result.Type.FAILURE) {
-            ConcurrentHashMap<String, JobDocVersion> shardJobs = this.sweptJobs.containsKey(shardId)
-                ? this.sweptJobs.get(shardId)
-                : new ConcurrentHashMap<>();
-            JobDocVersion version = shardJobs.get(delete.id());
+            Map<String, JobDocVersion> shardJobs = sweptJobs.get(shardId);
+            JobDocVersion version = shardJobs == null ? null : shardJobs.get(delete.id());
             log.debug("Deletion failed for scheduled job {}. Continuing with current version {}", delete.id(), version);
             return;
         }
@@ -253,14 +298,14 @@ public class JobSweeper extends LifecycleListener implements IndexingOperationLi
 
     @VisibleForTesting
     void sweep(ShardId shardId, String docId, BytesReference jobSource, JobDocVersion jobDocVersion) {
-        ConcurrentHashMap<String, JobDocVersion> jobVersionMap;
-        if (this.sweptJobs.containsKey(shardId)) {
-            jobVersionMap = this.sweptJobs.get(shardId);
-        } else {
-            jobVersionMap = new ConcurrentHashMap<>();
-            this.sweptJobs.put(shardId, jobVersionMap);
+        if (!enabled) {
+            return;
         }
+        ConcurrentHashMap<String, JobDocVersion> jobVersionMap = sweptJobs.computeIfAbsent(shardId, ignored -> new ConcurrentHashMap<>());
         jobVersionMap.compute(docId, (id, currentJobDocVersion) -> {
+            if (!enabled) {
+                return currentJobDocVersion;
+            }
             if (jobDocVersion.compareTo(currentJobDocVersion) <= 0) {
                 log.debug("Skipping job {}, new version {} <= current version {}", docId, jobDocVersion, currentJobDocVersion);
                 return currentJobDocVersion;
@@ -300,6 +345,9 @@ public class JobSweeper extends LifecycleListener implements IndexingOperationLi
 
     @Override
     public void clusterChanged(ClusterChangedEvent event) {
+        if (!enabled) {
+            return;
+        }
         for (String indexName : indexToProviders.keySet()) {
             if (event.indexRoutingTableChanged(indexName)) {
                 this.fullSweepExecutor.submit(() -> this.sweepIndex(indexName));
@@ -308,9 +356,10 @@ public class JobSweeper extends LifecycleListener implements IndexingOperationLi
     }
 
     @VisibleForTesting
-    void initBackgroundSweep() {
-        if (scheduledFullSweep != null) {
-            this.scheduledFullSweep.cancel();
+    synchronized void initBackgroundSweep() {
+        cancelBackgroundSweep();
+        if (!enabled) {
+            return;
         }
 
         Runnable scheduledSweep = () -> {
@@ -352,6 +401,9 @@ public class JobSweeper extends LifecycleListener implements IndexingOperationLi
 
     @VisibleForTesting
     void sweepIndex(String indexName) {
+        if (!enabled) {
+            return;
+        }
         ClusterState clusterState = this.clusterService.state();
         // checks to see if index no longer exists
         if (!clusterState.routingTable().hasIndex(indexName)) {
@@ -413,6 +465,9 @@ public class JobSweeper extends LifecycleListener implements IndexingOperationLi
         Set<String> seenJobIds = new HashSet<>();
         long searchAfter = startAfter;
         while (searchAfter >= -1L) {
+            if (!enabled) {
+                return;
+            }
             SearchRequest jobSearchRequest = new SearchRequest().indices(shardId.getIndexName())
                 .preference("_shards:" + shardId.id() + "|_primary")
                 .source(
