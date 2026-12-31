@@ -14,7 +14,7 @@ apply plugin: 'opensearch.rest-test'
 apply plugin: 'jacoco'
 
 
-def usingMultiNode = project.properties.containsKey('numNodes')
+def usingMultiNode = providers.gradleProperty('numNodes').isPresent()
 if (!usingMultiNode) {
     apply from: '../build-tools/opensearchplugin-coverage.gradle'
 }
@@ -27,9 +27,9 @@ import java.util.concurrent.Callable
 
 
 opensearchplugin {
-    name 'opensearch-job-scheduler-sample-extension'
-    description 'Sample plugin that extends OpenSearch Job Scheduler plugin'
-    classname 'org.opensearch.jobscheduler.sampleextension.SampleExtensionPlugin'
+    name = 'opensearch-job-scheduler-sample-extension'
+    description = 'Sample plugin that extends OpenSearch Job Scheduler plugin'
+    classname = 'org.opensearch.jobscheduler.sampleextension.SampleExtensionPlugin'
     extendedPlugins = ['opensearch-job-scheduler']
 }
 
@@ -41,9 +41,9 @@ ext {
 
 repositories {
     mavenLocal()
-    maven { url "https://ci.opensearch.org/maven2/" }
+    maven { url = "https://ci.opensearch.org/maven2/" }
     mavenCentral()
-    maven { url "https://ci.opensearch.org/ci/dbc/snapshots/maven/" }
+    maven { url = "https://ci.opensearch.org/ci/dbc/snapshots/maven/" }
 }
 
 configurations {
@@ -78,10 +78,8 @@ integTest {
         failOnPassedAfterRetry = false
         maxRetries = 3
     }
-    if (project.hasProperty('excludeTests')) {
-        project.properties['excludeTests']?.replaceAll('\\s', '')?.split('[,;]')?.each {
-            exclude "${it}"
-        }
+    providers.gradleProperty('excludeTests').orNull?.replaceAll('\\s', '')?.split('[,;]')?.each {
+        exclude it
     }
     systemProperty 'tests.security.manager', 'true'
     systemProperty 'java.io.tmpdir', es_tmp_dir.absolutePath
@@ -382,20 +380,20 @@ run {
     useCluster testClusters.integTest
 }
 
-// report covering both sample & root plugin classes
+// The combined report needs the SPI source sets before it is configured.
+evaluationDependsOn(':opensearch-job-scheduler-spi')
 tasks.register('jacocoSamplePluginReport', JacocoReport) {
     dependsOn integTest, test
     executionData.from = [integTest.jacoco.destinationFile, test.jacoco.destinationFile]
 
     def sampleClasses = sourceSets.main.output.classesDirs
     def rootClasses   = project(':').sourceSets.main.output.classesDirs
-    def spiClasses = project(':opensearch-job-scheduler-spi').sourceSets.main.output.classesDirs
-    classDirectories  = files(sampleClasses, rootClasses, spiClasses)
+    def spiMain = project(':opensearch-job-scheduler-spi').extensions.getByType(SourceSetContainer).named('main').get()
+    classDirectories = files(sampleClasses, rootClasses, spiMain.output.classesDirs)
 
     def sampleSrc = sourceSets.main.allSource.srcDirs
     def rootSrc   = project(':').sourceSets.main.allSource.srcDirs
-    def spiSrc = project(':opensearch-job-scheduler-spi').sourceSets.main.allSource.srcDirs
-    sourceDirectories = files(sampleSrc, rootSrc, spiSrc)
+    sourceDirectories = files(sampleSrc, rootSrc, spiMain.allSource.srcDirs)
 
     reports {
         xml.required  = true

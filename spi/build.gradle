@@ -20,9 +20,9 @@ apply plugin: 'opensearch.java-agent'
 
 repositories {
     mavenLocal()
-    maven { url "https://ci.opensearch.org/maven2/" }
+    maven { url = "https://ci.opensearch.org/maven2/" }
     mavenCentral()
-    maven { url "https://ci.opensearch.org/ci/dbc/snapshots/maven/" }
+    maven { url = "https://ci.opensearch.org/ci/dbc/snapshots/maven/" }
 }
 
 ext {
@@ -77,20 +77,20 @@ test {
         failOnPassedAfterRetry = false
         maxRetries = 5
     }
+    def shadowJarFiles = files(tasks.named('shadowJar'))
+    def shadowDependencies = configurations.getByName(ShadowBasePlugin.CONFIGURATION_NAME)
+    def mainRuntimeClasspath = sourceSets.main.runtimeClasspath
     doFirst {
-        // reverse operation of https://github.com/elastic/elasticsearch/blob/7.6/buildSrc/src/main/groovy/org/elasticsearch/gradle/BuildPlugin.groovy#L736-L743
-        // to fix the classpath for unit tests
-        test.classpath -= project.files(project.tasks.named('shadowJar'))
-        test.classpath -= project.configurations.getByName(ShadowBasePlugin.CONFIGURATION_NAME)
-        test.classpath += project.extensions.getByType(SourceSetContainer).getByName(SourceSet.MAIN_SOURCE_SET_NAME).runtimeClasspath
+        // Use the unshaded classes and dependencies for unit tests.
+        classpath = classpath - shadowJarFiles - shadowDependencies + mainRuntimeClasspath
     }
     // add "-Dtests.security.manager=false" to VM options if you want to run integ tests in IntelliJ
     systemProperty 'tests.security.manager', 'true'
 }
 
 task integTest(type: RestIntegTestTask) {
-    description 'Run integ test with opensearch test framework'
-    group 'verification'
+    description = 'Run integ test with opensearch test framework'
+    group = 'verification'
     systemProperty 'tests.security.manager', 'true'
 }
 
