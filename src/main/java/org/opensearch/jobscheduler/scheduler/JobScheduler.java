@@ -42,12 +42,33 @@ public class JobScheduler {
     private ScheduledJobInfo scheduledJobInfo;
     private Clock clock;
     private final LockService lockService;
+    private volatile boolean paused;
 
     public JobScheduler(ThreadPool threadPool, final LockService lockService) {
         this.threadPool = threadPool;
         this.scheduledJobInfo = new ScheduledJobInfo();
         this.clock = Clock.systemDefaultZone();
         this.lockService = lockService;
+    }
+
+    public void setPaused(boolean paused) {
+        this.paused = paused;
+    }
+
+    /** Cancel pending runs without interrupting jobs already dispatched to a plugin. */
+    public void cancelPendingJobs() {
+        scheduledJobInfo.getJobInfoMap().values().forEach(jobs -> {
+            synchronized (jobs) {
+                jobs.values().forEach(job -> {
+                    job.setDescheduled(true);
+                    Scheduler.ScheduledCancellable pending = job.getScheduledCancellable();
+                    if (pending != null) {
+                        pending.cancel();
+                    }
+                });
+                jobs.clear();
+            }
+        });
     }
 
     @VisibleForTesting
@@ -75,6 +96,9 @@ public class JobScheduler {
         log.info("Scheduling job id {} for index {} .", docId, indexName);
         JobSchedulingInfo jobInfo;
         synchronized (this.scheduledJobInfo.getJobsByIndex(indexName)) {
+            if (paused) {
+                return false;
+            }
             jobInfo = this.scheduledJobInfo.getJobInfo(indexName, docId);
             if (jobInfo == null) {
                 jobInfo = new JobSchedulingInfo(indexName, docId, scheduledJobParameter);
@@ -182,7 +206,7 @@ public class JobScheduler {
         jobInfo.setExpectedExecutionTime(nextExecutionTime);
 
         Runnable runnable = () -> {
-            if (jobInfo.isDescheduled()) {
+            if (paused || jobInfo.isDescheduled()) {
                 return;
             }
 
@@ -200,10 +224,12 @@ public class JobScheduler {
                 jobInfo.getJobId()
             );
 
-            jobRunner.runJob(jobParameter, context);
+            if (!paused && !jobInfo.isDescheduled()) {
+                jobRunner.runJob(jobParameter, context);
+            }
         };
 
-        if (jobInfo.isDescheduled()) {
+        if (paused || jobInfo.isDescheduled()) {
             return false;
         }
 

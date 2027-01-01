@@ -37,6 +37,27 @@ Add the following to your plugin to integrate with JobScheduler
 3. Add the resource file
 * Create `org.opensearch.jobscheduler.spi.JobSchedulerExtension` [file](https://github.com/opensearch-project/job-scheduler/blob/main/sample-extension-plugin/src/main/resources/META-INF/services/org.opensearch.jobscheduler.spi.JobSchedulerExtension#L1).
 
+## Pause scheduled jobs for maintenance
+
+To pause Job Scheduler across the cluster, run the following in Dev Tools.
+
+```json
+PUT /_cluster/settings
+{
+  "persistent": {
+    "plugins.jobscheduler.enabled": false
+  }
+}
+```
+
+Once each node applies the setting, it stops triggering jobs and cancels pending timers.
+Jobs already running can finish. An acknowledged settings update does not mean those jobs have finished.
+The pause survives restarts and leaves saved job definitions unchanged.
+
+To resume, set `plugins.jobscheduler.enabled` to `true` or clear the override with `null` to use the node default (enabled).
+Job Scheduler scans the job indices again and schedules the next run for each enabled job.
+Missed runs are skipped.
+
 ## Contributing
 
 See [developer guide](DEVELOPER_GUIDE.md) and [how to contribute to this project](CONTRIBUTING.md).

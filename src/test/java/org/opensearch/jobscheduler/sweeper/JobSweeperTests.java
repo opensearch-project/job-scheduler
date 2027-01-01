@@ -134,6 +134,51 @@ public class JobSweeperTests extends OpenSearchAllocationTestCase {
         );
     }
 
+    public void testMaintenancePauseAndResume() throws Exception {
+        Scheduler.Cancellable timer = Mockito.mock(Scheduler.Cancellable.class);
+        Mockito.when(threadPool.scheduleWithFixedDelay(Mockito.any(), Mockito.any(), Mockito.anyString())).thenReturn(timer);
+        ShardId shard = new ShardId(new Index("index-name", IndexMetadata.INDEX_UUID_NA_VALUE), 0);
+        JobDocVersion version = new JobDocVersion(1L, 1L, 2L);
+        ScheduledJobParameter job = Mockito.mock(ScheduledJobParameter.class);
+        Mockito.when(jobParser.parse(Mockito.any(), Mockito.eq("id"), Mockito.eq(version))).thenReturn(job);
+        Mockito.when(clusterService.state()).thenReturn(buildSingleShardClusterState("index-name"));
+        SearchResponse response = Mockito.mock(SearchResponse.class);
+        Mockito.when(response.status()).thenReturn(RestStatus.OK);
+        Mockito.when(response.getHits()).thenReturn(new SearchHits(new SearchHit[0], null, 1.0f));
+        ActionFuture<SearchResponse> future = Mockito.mock(ActionFuture.class);
+        Mockito.when(future.actionGet(Mockito.any(TimeValue.class))).thenReturn(response);
+        Mockito.when(client.search(Mockito.any())).thenReturn(future);
+        try {
+            sweeper.afterStart();
+            sweeper.sweep(shard, "id", getTestJsonSource(), version);
+            clusterService.getClusterSettings().applySettings(Settings.builder().put(JobSchedulerSettings.ENABLED.getKey(), false).build());
+            Mockito.verify(timer).cancel();
+            Mockito.verify(scheduler).setPaused(true);
+            sweeper.sweepIndex("index-name");
+            sweeper.sweep(shard, "id", getTestJsonSource(), new JobDocVersion(1L, 2L, 3L));
+            Mockito.verify(client, Mockito.never()).search(Mockito.any());
+            Mockito.verify(jobParser).parse(Mockito.any(), Mockito.anyString(), Mockito.any(JobDocVersion.class));
+
+            clusterService.getClusterSettings().applySettings(Settings.EMPTY);
+            Mockito.verify(client, Mockito.timeout(5000)).search(Mockito.any());
+            Mockito.verify(scheduler).cancelPendingJobs();
+            Mockito.verify(threadPool, Mockito.times(2)).scheduleWithFixedDelay(Mockito.any(), Mockito.any(), Mockito.anyString());
+            sweeper.sweep(shard, "id", getTestJsonSource(), version);
+            Mockito.verify(scheduler, Mockito.times(2))
+                .schedule(
+                    Mockito.eq("index-name"),
+                    Mockito.eq("id"),
+                    Mockito.eq(job),
+                    Mockito.eq(jobRunner),
+                    Mockito.eq(version),
+                    Mockito.anyDouble()
+                );
+        } finally {
+            sweeper.beforeStop();
+            sweeper.beforeClose();
+        }
+    }
+
     public void testAfterStart() {
         this.sweeper.afterStart();
         Mockito.verify(this.threadPool).scheduleWithFixedDelay(Mockito.any(), Mockito.any(), Mockito.anyString());
@@ -614,6 +659,7 @@ public class JobSweeperTests extends OpenSearchAllocationTestCase {
     private Set<Setting<?>> jobSchedulerClusterSettings() {
         Set<Setting<?>> settingSet = new HashSet<>();
         settingSet.addAll(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        settingSet.add(JobSchedulerSettings.ENABLED);
         settingSet.add(JobSchedulerSettings.REQUEST_TIMEOUT);
         settingSet.add(JobSchedulerSettings.SWEEP_PERIOD);
         settingSet.add(JobSchedulerSettings.SWEEP_BACKOFF_RETRY_COUNT);

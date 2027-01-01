@@ -13,6 +13,13 @@ import org.opensearch.node.remotestore.RemoteStoreNodeAttribute;
 import org.opensearch.common.unit.TimeValue;
 
 public class JobSchedulerSettings {
+    public static final Setting<Boolean> ENABLED = Setting.boolSetting(
+        "plugins.jobscheduler.enabled",
+        true,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static final Setting<TimeValue> REQUEST_TIMEOUT = Setting.positiveTimeSetting(
         "plugins.jobscheduler.request_timeout",
         LegacyOpenDistroJobSchedulerSettings.REQUEST_TIMEOUT,
